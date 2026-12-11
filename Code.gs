@@ -6,18 +6,23 @@
  * - Open an email: how many inbox conversations are from the sender's domain
  *   (subdomains included), the subdomains seen, and a button to show them.
  * - Every card ends with your favorite labels and how many of their
- *   conversations are still in your inbox.
+ *   conversations are still in your inbox. The landing page also has a
+ *   collapsible "Inbox by label" list of labels with mail in the inbox.
  *
  * The slow counting happens in a snapshot that's saved once a day (and when
  * you press Refresh), so the sidebar mostly just reads saved numbers.
+ * Counts of 500 or more show Gmail's estimate (~N), and a count Gmail
+ * couldn't answer shows "?" instead of 0.
  * It only reads From headers and counts. It never reads message bodies and
  * never changes anything in Gmail.
  */
 
-const SAMPLE_SIZE = 500;     // newest inbox emails read to find candidate domains
-const CANDIDATES = 40;       // domains that get an exact count
+const SAMPLE_SIZE = 250;     // newest inbox emails read to find candidate domains and labels
+const CANDIDATES = 40;       // domains that get counted
 const TOP_N = 20;            // domains shown on the landing page
-const FETCH_BATCH = 50;      // Gmail requests sent at once
+const READ_BATCH = 50;       // email reads sent to Gmail at once
+const COUNT_BATCH = 10;      // searches sent to Gmail at once (more gets turned away)
+const PAGE = 500;            // most conversations Gmail lists per request
 const API = 'https://gmail.googleapis.com/gmail/v1/users/me/';
 
 // Gmail's inbox tabs, offered alongside your own labels.
@@ -43,9 +48,14 @@ function onGmailMessageOpen(e) {
       return [messageCard('Couldn\'t read the sender\'s address.')];
     }
     const domain = getBaseDomain(senderDomain);
-    const count = countThreads({ q: searchQuery(domain) });
     const snapshot = loadJson('snapshot');
-    const subdomains = new Set((snapshot && snapshot.subs[domain]) || []);
+    // Use the saved count when the domain is in the snapshot; otherwise
+    // one live search (a single request, so it stays quick).
+    const saved = snapshot && snapshot.counts && snapshot.counts[domain];
+    const count = saved
+      ? { count: saved[0], approx: !!saved[1], updated: snapshot.updated }
+      : countThreads({ q: searchQuery(domain) });
+    const subdomains = new Set((snapshot && snapshot.subs && snapshot.subs[domain]) || []);
     subdomains.add(senderDomain);
     return [buildEmailCard(domain, senderDomain, count, Array.from(subdomains).sort(), snapshot)];
   } catch (err) {
@@ -63,7 +73,7 @@ function buildHomeCard() {
   if (snapshot && snapshot.top.length) {
     snapshot.top.forEach(d => {
       top.addWidget(CardService.newDecoratedText()
-        .setText('<b>' + d.count + '</b>  ' + d.domain)
+        .setText('<b>' + formatCount(d.count, d.approx) + '</b>  ' + d.domain)
         .setOpenLink(searchLink(searchQuery(d.domain))));
     });
   } else {
@@ -87,17 +97,24 @@ function buildHomeCard() {
   card.addSection(controls);
 
   addFavoritesSection(card, snapshot);
+  addLabelsSection(card, snapshot);
   return card.build();
 }
 
+// count is {count, approx, updated?}: updated is set when it came from the snapshot.
 function buildEmailCard(domain, senderDomain, count, subdomains, snapshot) {
-  const noun = count === 1 ? 'conversation' : 'conversations';
+  const noun = count.count === 1 && !count.approx ? 'conversation' : 'conversations';
   const section = CardService.newCardSection()
     .addWidget(CardService.newTextParagraph()
-      .setText('<b>' + count + '</b> ' + noun + ' from <b>' + domain + '</b> in your inbox, including subdomains'))
-    .addWidget(CardService.newTextButton()
-      .setText('Show them')
-      .setOpenLink(searchLink(searchQuery(domain))));
+      .setText('<b>' + formatCount(count.count, count.approx) + '</b> ' + noun + ' from <b>' + domain +
+        '</b> in your inbox, including subdomains'));
+  if (count.updated) {
+    section.addWidget(CardService.newTextParagraph()
+      .setText('<i>Counted ' + timeAgo(count.updated) + '</i>'));
+  }
+  section.addWidget(CardService.newTextButton()
+    .setText('Show them')
+    .setOpenLink(searchLink(searchQuery(domain))));
 
   if (senderDomain !== domain) {
     section.addWidget(CardService.newTextParagraph()
@@ -119,15 +136,34 @@ function buildEmailCard(domain, senderDomain, count, subdomains, snapshot) {
 function addFavoritesSection(card, snapshot) {
   const favorites = loadJson('favorites') || [];
   if (!favorites.length) return;
-  const counts = {};
-  ((snapshot && snapshot.labels) || []).forEach(l => counts[l.id] = l.count);
+  const saved = {};
+  ((snapshot && snapshot.labels) || []).forEach(l => saved[l.id] = l);
 
   const section = CardService.newCardSection().setHeader('Favorites (in inbox)');
   favorites.forEach(f => {
-    const count = f.id in counts ? counts[f.id] : '–';
+    const count = f.id in saved ? formatCount(saved[f.id].count, saved[f.id].approx) : '–';
     section.addWidget(CardService.newDecoratedText()
       .setText('<b>' + count + '</b>  ' + f.name)
       .setOpenLink(searchLink('in:inbox ' + labelSearch(f))));
+  });
+  card.addSection(section);
+}
+
+// Adds a collapsible "Inbox by label" list: your own labels with anything
+// in the inbox (among those the snapshot counted). Inbox tabs are left out, biggest first. Uses the saved counts.
+function addLabelsSection(card, snapshot) {
+  const labels = ((snapshot && snapshot.labels) || [])
+    .filter(l => l.name && l.count !== 0 && !isCategory(l))
+    .sort((a, b) => (b.count === null ? -1 : b.count) - (a.count === null ? -1 : a.count));
+  if (!labels.length) return;
+
+  const section = CardService.newCardSection()
+    .setHeader('Inbox by label')
+    .setCollapsible(true);
+  labels.forEach(l => {
+    section.addWidget(CardService.newDecoratedText()
+      .setText('<b>' + formatCount(l.count, l.approx) + '</b>  ' + l.name)
+      .setOpenLink(searchLink('in:inbox ' + labelSearch(l))));
   });
   card.addSection(section);
 }
@@ -159,9 +195,31 @@ function messageCard(text) {
 
 // ---------------------------------------------------------------- buttons
 
+// Gmail allows each person a fixed amount of API use per minute, so a
+// second press within a minute just shows the numbers already saved.
+const REFRESH_COOLDOWN_MS = 60 * 1000;
+
 function onRefresh(e) {
-  buildSnapshot();
+  const snapshot = loadJson('snapshot');
+  if (snapshot && Date.now() - snapshot.updated < REFRESH_COOLDOWN_MS) {
+    return notify('Just updated. Try again in a minute.');
+  }
+  try {
+    buildSnapshot();
+  } catch (err) {
+    console.error(err);
+    const tooFast = /quota|rate limit/i.test(err.message);
+    return notify(tooFast
+      ? 'Gmail says slow down. Try Refresh again in a minute.'
+      : 'Refresh failed: ' + err.message);
+  }
   return updateCard(buildHomeCard());
+}
+
+function notify(text) {
+  return CardService.newActionResponseBuilder()
+    .setNotification(CardService.newNotification().setText(text))
+    .build();
 }
 
 function onOpenSettings(e) {
@@ -173,13 +231,20 @@ function onOpenSettings(e) {
 function onSaveSettings(e) {
   const input = e.commonEventObject.formInputs && e.commonEventObject.formInputs.favorites;
   const ids = new Set(input ? input.stringInputs.value : []);
-  saveJson('favorites', allLabels().filter(l => ids.has(l.id)));
+  const favorites = allLabels().filter(l => ids.has(l.id));
+  saveJson('favorites', favorites);
 
-  // Label counts are quick, so update just those instead of a full refresh.
+  // Count only favorites the snapshot doesn't have yet (usually none or a few).
   const snapshot = loadJson('snapshot');
   if (snapshot) {
-    snapshot.labels = countFavoriteLabels();
-    saveJson('snapshot', snapshot);
+    const have = new Set((snapshot.labels || []).filter(l => l.name).map(l => l.id));
+    const missing = favorites.filter(f => !have.has(f.id));
+    if (missing.length) {
+      const counts = countThreadsMany(missing.map(f => ({ labelIds: ['INBOX', f.id] })));
+      snapshot.labels = (snapshot.labels || []).filter(l => l.name).concat(missing.map((f, i) =>
+        ({ id: f.id, name: f.name, count: counts[i].count, approx: counts[i].approx })));
+      saveJson('snapshot', snapshot);
+    }
   }
   return CardService.newActionResponseBuilder()
     .setNavigation(CardService.newNavigation().popToRoot().updateCard(buildHomeCard()))
@@ -210,19 +275,26 @@ function dailyUpdate() {
 }
 
 // Finds the top domains in the inbox and saves them with subdomains and
-// favorite label counts.
-//  1. Read the senders of the newest inbox emails to find candidate domains.
-//  2. Get an exact conversation count for the most common candidates.
+// inbox counts for labels.
+//  1. Read the sender and labels of the newest inbox emails to find
+//     candidate domains and the labels in use.
+//  2. Count conversations for the most common candidates, the labels seen,
+//     and your favorites, one request each (exact under 500, Gmail's
+//     estimate above).
+// Rough Gmail cost: 5 units per email read, 10 per count, out of about
+// 15,000 per minute per person.
 function buildSnapshot() {
   const me = Gmail.Users.getProfile('me').emailAddress.toLowerCase();
   const messages = listInboxMessages(SAMPLE_SIZE);
   const responses = gmailFetchAll(messages.map(m =>
-    'messages/' + m.id + '?format=metadata&metadataHeaders=From&fields=payload/headers'));
+    'messages/' + m.id + '?format=metadata&metadataHeaders=From&fields=labelIds,payload/headers'), READ_BATCH);
 
   const sample = {};   // base domain -> {threads: Set, subs: Set}
+  const seenLabels = new Set();
   responses.forEach((r, i) => {
     if (!r) return;
-    const header = (r.payload.headers || []).find(h => h.name.toLowerCase() === 'from');
+    (r.labelIds || []).forEach(id => seenLabels.add(id));
+    const header = ((r.payload && r.payload.headers) || []).find(h => h.name.toLowerCase() === 'from');
     const from = header ? header.value : '';
     if (from.toLowerCase().indexOf(me) !== -1) return;   // skip your own replies
     const sub = getDomain(from);
@@ -236,10 +308,26 @@ function buildSnapshot() {
   const candidates = Object.keys(sample)
     .sort((a, b) => sample[b].threads.size - sample[a].threads.size)
     .slice(0, CANDIDATES);
-  const counts = countThreadsMany(candidates.map(d => ({ q: searchQuery(d) })));
+  // Counting every label can blow Gmail's per-minute limit when you have
+  // lots of them, so only count your own labels seen in the sample, plus
+  // favorites (which can include inbox tabs).
+  const favoriteIds = new Set((loadJson('favorites') || []).map(f => f.id));
+  const labels = allLabels().filter(l =>
+    (seenLabels.has(l.id) && !isCategory(l)) || favoriteIds.has(l.id));
+  // Domains and labels go out together so they share the same throttling.
+  const results = countThreadsMany(
+    candidates.map(d => ({ q: searchQuery(d) }))
+      .concat(labels.map(l => ({ labelIds: ['INBOX', l.id] }))));
+  const domainCounts = results.slice(0, candidates.length);
+  const labelCounts = results.slice(candidates.length);
+
+  const counts = {};   // domain -> [count, 1 if estimated]; read when an email opens
+  candidates.forEach((d, i) => {
+    if (domainCounts[i].count !== null) counts[d] = [domainCounts[i].count, domainCounts[i].approx ? 1 : 0];
+  });
   const top = candidates
-    .map((domain, i) => ({ domain: domain, count: counts[i] }))
-    .sort((a, b) => b.count - a.count)
+    .map((domain, i) => ({ domain: domain, count: domainCounts[i].count, approx: domainCounts[i].approx }))
+    .sort((a, b) => (b.count === null ? -1 : b.count) - (a.count === null ? -1 : a.count))
     .slice(0, TOP_N);
 
   const subs = {};
@@ -248,15 +336,10 @@ function buildSnapshot() {
   saveJson('snapshot', {
     updated: Date.now(),
     top: top,
+    counts: counts,
     subs: subs,
-    labels: countFavoriteLabels(),
+    labels: labels.map((l, i) => ({ id: l.id, name: l.name, count: labelCounts[i].count, approx: labelCounts[i].approx })),
   });
-}
-
-function countFavoriteLabels() {
-  const favorites = loadJson('favorites') || [];
-  const counts = countThreadsMany(favorites.map(f => ({ labelIds: ['INBOX', f.id] })));
-  return favorites.map((f, i) => ({ id: f.id, count: counts[i] }));
 }
 
 // Newest inbox emails as [{id, threadId}].
@@ -288,46 +371,44 @@ function getFrom(messageId) {
   return header ? header.value : '';
 }
 
-// Counts conversations matching {q} or {labelIds}, 500 at a time.
+// Counts conversations matching {q} or {labelIds} with one request.
+// Returns {count, approx}: exact under 500, Gmail's estimate (approx: true)
+// past that, and count: null if Gmail didn't answer.
 function countThreads(params) {
   return countThreadsMany([params])[0];
 }
 
-// Same as countThreads, but sends all the first requests at once.
+// Same as countThreads for many searches, sent COUNT_BATCH at a time.
 function countThreadsMany(paramsList) {
-  const paths = paramsList.map(threadListPath);
-  const pages = gmailFetchAll(paths);
-  return pages.map((page, i) => {
-    let count = 0;
-    while (page) {
-      count += (page.threads || []).length;
-      page = page.nextPageToken
-        ? gmailFetchAll([paths[i] + '&pageToken=' + encodeURIComponent(page.nextPageToken)])[0]
-        : null;
-    }
-    return count;
+  const pages = gmailFetchAll(paramsList.map(threadListPath), COUNT_BATCH);
+  return pages.map(page => {
+    if (!page) return { count: null, approx: false };
+    const listed = (page.threads || []).length;
+    if (!page.nextPageToken) return { count: listed, approx: false };
+    return { count: Math.max(page.resultSizeEstimate || 0, listed), approx: true };
   });
 }
 
 function threadListPath(params) {
-  let path = 'threads?maxResults=500&fields=' + encodeURIComponent('threads/id,nextPageToken');
+  let path = 'threads?maxResults=' + PAGE + '&fields=' +
+    encodeURIComponent('threads/id,nextPageToken,resultSizeEstimate');
   if (params.q) path += '&q=' + encodeURIComponent(params.q);
   (params.labelIds || []).forEach(id => path += '&labelIds=' + encodeURIComponent(id));
   return path;
 }
 
-// Sends Gmail API requests in parallel batches and returns the parsed
-// responses in the same order (null for any that failed). Requests Gmail
-// turns away for going too fast are retried after a short pause.
-function gmailFetchAll(paths) {
+// Sends Gmail API requests in parallel batches of batchSize and returns the
+// parsed responses in the same order (null for any that failed). Requests
+// Gmail turns away for going too fast are retried after 1, 2, then 4 seconds.
+function gmailFetchAll(paths, batchSize) {
   const token = ScriptApp.getOAuthToken();
   const results = new Array(paths.length).fill(null);
   let todo = paths.map((p, i) => i);
-  for (let attempt = 0; attempt < 3 && todo.length; attempt++) {
-    if (attempt) Utilities.sleep(1000 * attempt);
+  for (let attempt = 0; attempt < 4 && todo.length; attempt++) {
+    if (attempt) Utilities.sleep(1000 * Math.pow(2, attempt - 1));
     const retry = [];
-    for (let start = 0; start < todo.length; start += FETCH_BATCH) {
-      const batch = todo.slice(start, start + FETCH_BATCH);
+    for (let start = 0; start < todo.length; start += batchSize) {
+      const batch = todo.slice(start, start + batchSize);
       const responses = UrlFetchApp.fetchAll(batch.map(i => ({
         url: API + paths[i],
         headers: { Authorization: 'Bearer ' + token },
@@ -342,6 +423,7 @@ function gmailFetchAll(paths) {
     }
     todo = retry;
   }
+  todo.forEach(i => console.warn('Gmail request gave up after retries: ' + paths[i]));
   return results;
 }
 
@@ -352,6 +434,10 @@ function allLabels() {
     .map(l => ({ id: l.id, name: l.name }))
     .sort((a, b) => a.name.localeCompare(b.name));
   return CATEGORIES.map(c => ({ id: c.id, name: c.name })).concat(own);
+}
+
+function isCategory(label) {
+  return CATEGORIES.some(c => c.id === label.id);
 }
 
 // Gmail search for a label: "Presale Codes" -> label:presale-codes
@@ -421,6 +507,13 @@ function loadJson(key) {
   let text = '';
   for (let i = 0; i < n; i++) text += props[key + '_' + i] || '';
   return JSON.parse(text);
+}
+
+// 42 -> "42", 2300 estimated -> "~2,300", null (Gmail didn't answer) -> "?"
+function formatCount(count, approx) {
+  if (count === null || count === undefined) return '?';
+  const text = String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return approx ? '~' + text : text;
 }
 
 // 1700000000000 -> "3 hours ago"
